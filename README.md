@@ -1,41 +1,36 @@
 # Vera — Merchant & Customer Engagement Composer
 
-Deterministic 4-context message composer, stateful multi-turn reply handler, and FastAPI HTTP service for magicpin's Vera challenge.
+Deterministic 4-context message composer, stateful multi-turn handler, and FastAPI service for magicpin's Vera challenge.
 
 ## Approach
 
-1. **4-Context Deterministic Composer (`bot.py`)**
-   - `compose(category, merchant, trigger, customer=None)` selects the single highest-signal fact from `trigger.payload` (or `merchant.performance` / `category.digest` / `customer.relationship` when trigger payloads are sparse) and builds a concise, category-voiced message (`dentists`, `salons`, `restaurants`, `gyms`, `pharmacies`).
-   - **Strict grounding & guardrails**: Never fabricates prices, dates, or counts; enforces `category.voice.vocab_taboo` / `taboos`, strips URLs and internal jargon, and honors language preferences (`en`, `hi`, `hi-en mix`, `ta-en mix`, etc.).
-   - **Consent & restraint**: Verifies `preferences.reminder_opt_in`, `consent.opted_in_at`, reachable channel, and `consent.scope` before emitting `merchant_on_behalf` messages; suppresses duplicates via `suppression_key` and caps `/v1/tick` at 20 urgency-ranked actions.
+1. **Composer (`bot.py`)**: `compose(category, merchant, trigger, customer=None)` picks the single highest-priority verifiable signal from `trigger.payload`, `merchant.performance`, `merchant.offers`, and `category.digest`, then renders a concise, category-voiced message (`dentists`, `salons`, `restaurants`, `gyms`, `pharmacies`). Unknown trigger kinds are translated via `_plain_topic_from_payload()` so internal trigger names never appear to merchants, and percentage trends use plain phrasing (`"dipped 10%"`, `"up 40%"`) without `+`/`-` signs or unsupported causal claims.
+2. **Multi-Turn Handler (`conversation_handlers.py`)**: `respond(state, message)` handles WhatsApp Business auto-replies (`wait` then `end`), commitment-to-action transitions (`"ok let's do it"` -> immediate concrete next step with no qualifying questions), `"stop"` / hostility (`end`), off-topic redirection, Hinglish switching, and anti-repetition.
+3. **HTTP Service (`bot.py`)**: Exposes `GET /v1/healthz`, `GET /v1/metadata`, `POST /v1/context` (atomic versioning, `409 stale_version`, 500 KB cap), `POST /v1/tick` (urgency-ranked, max 20 actions), `POST /v1/reply`, and `POST /v1/teardown`, protected by a re-entrant lock for 10+ RPS concurrency.
 
-2. **Stateful Multi-Turn Handler (`conversation_handlers.py`)**
-   - `respond(state, message)` handles WhatsApp Business auto-replies (`wait` on first canned detection, `end` on repeat), immediate commitment-to-action transitions (`"ok let's do it"` -> concrete next step with zero qualifying questions), `"stop"` / hostility (`end` + merchant opt-out), off-topic curveballs (polite boundary + redirect to active thread), Hinglish switching, and per-conversation anti-repetition.
+## Why Deterministic Rules Over an LLM
 
-3. **HTTP Service (`bot.py`)**
-   - Exposes `GET /v1/healthz`, `GET /v1/metadata`, `POST /v1/context` (atomic versioning, `409 stale_version`, 500 KB cap), `POST /v1/tick`, and `POST /v1/reply`, guarded by an `asyncio.Lock` for 10+ RPS concurrency.
+- **Latency & reliability**: Responds in `<25ms` locally (`~300–500ms` over HTTPS on Render), avoiding the 30s judge timeout and external LLM `HTTP 429` / outage risk during the 60-minute test window.
+- **Reproducibility & zero hallucination**: Identical inputs always produce byte-for-byte identical outputs at `$0` runtime cost, with zero risk of invented prices, dates, or citations.
+- **Tradeoff**: Less stylistic variety than a `temperature=0` frontier LLM rewriter, though unseen trigger payloads generalize cleanly from pushed fields.
 
-## Model Choice & Tradeoffs
+## Consent, Suppression & Sparse Data
 
-- **Choice**: `deterministic-rules-v1` (pure rule-based signal selection + category/language templates, zero runtime LLM calls).
-- **Why**: Guarantees 100% determinism for identical inputs, `<25ms` response latency (well under the 30s timeout and 10 RPS budget), zero API cost or rate-limit failure risk during the 60-minute judge window, and zero hallucination penalties.
-- **Tradeoff**: Less stylistic variation on novel phrasing than a frontier LLM (`temperature=0` + response caching), though unseen `trigger.kind` values are handled dynamically by extracting pushed `payload` facts and latest `category.digest` items.
+- **Consent**: Customer sends (`send_as="merchant_on_behalf"`) require `reminder_opt_in != False`, a reachable channel (`channel != "none_recorded"`), a non-null `consent.opted_in_at`, and a compatible `consent.scope`. Unconsented customers (e.g., `c_015_anonymous_for_m010`) return empty `body` and are skipped in `/v1/tick`.
+- **Suppression**: Tracks `suppression_key` dedup across ticks, suppresses opted-out/hostile merchants, allows at most one action per `(merchant_id, customer_id)` per tick, and blocks verbatim repeats in `/v1/reply`.
+- **Sparse data**: Missing `views`/`calls`/`ctr`/`delta` values are omitted rather than defaulted to `0`. When no metrics, offers, digest items, or payload facts exist, `compose()` asks for one concrete missing detail (`locality` / `top service and price`) if the business name is known, or sends nothing (`body=""`).
 
-## Local Evaluation (Groq `openai/gpt-oss-120b` Judge)
+## State Storage & Render Free Limitation
 
-| Evaluation | Before | After | Notes |
-|---|---:|---:|---|
-| `judge_simulator.py` (`all`) | — | **4/4 PASS** | `warmup`, `auto_reply`, `intent`, `hostile` |
-| `judge_simulator.py` (`full_evaluation`, 14 msgs) | 36/50 (72%) | **40/50 (80%)** | **EXCELLENT** — Spec `6->8`, Cat `8`, Merch `7->9`, Dec `8`, Eng `7` |
-| Customer messages (5 consented + 1 suppressed) | 40.6/50 (81%) | **42.2/50 (84%)** | Unconsented `c_015` suppressed; regional greetings & urgency added |
-| `test_vera.py` (8 unit + API + restart + 10-RPS tests) | 7/7 PASS | **8/8 PASS** | Includes multi-process SQLite restart & `POST /v1/teardown` checks |
+- Contexts, conversations, suppression keys, opt-outs, and auto-reply counts are cached in memory (keeping `/v1/healthz` pure in-memory) and persisted write-through to **SQLite (`vera_state.db`, WAL mode)**, reloaded on startup and wiped on `POST /v1/teardown`.
+- **Render Free limitation**: Render's Free web service (`$0/mo`, single `--workers 1` instance) uses an **ephemeral filesystem** and spins down after 15 minutes of inactivity, which wipes `vera_state.db` on sleep or container restart. A 5-minute **UptimeRobot** ping on `/v1/healthz` keeps the instance awake during evaluation.
 
-*Key improvements between Before and After*: removed ungrounded `offer_catalog` / `customer_aggregate` figures when absent from merchant offers/judge context slice, enforced business name + locality + `views/calls/CTR` anchoring, removed internal reference strings, and added regional customer greetings + time-bound CTAs.
+## Verification & Scores (Groq `openai/gpt-oss-120b` Judge)
 
-## Running Locally
-
-```bash
-pip install -r requirements.txt
-uvicorn bot:app --host 0.0.0.0 --port 8080
-python test_vera.py
-```
+| Check | Local | Live Render (`https://magicpin-vera-ai-5fbk.onrender.com`) |
+|---|---|---|
+| `test_vera.py` (8 unit, API, 10-RPS & restart tests) | **8/8 PASS** | — |
+| `examples/api-call-examples.md` replay (`1.1–2.9`) | **PASS** | **PASS** (`291–1,126ms`) |
+| `judge_simulator.py` (`TEST_SCENARIO="all"`) | **4/4 PASS** | **4/4 PASS** |
+| `judge_simulator.py` (`full_evaluation`, 14 msgs) | **40/50 (80%) — EXCELLENT** | **34/50 (68%)** — msgs 1–7 scored **40–44/50**; msgs 8–14 hit Groq `HTTP 429` rate limits and fell back to heuristic `30/50` |
+| Customer messages (5 consented + 1 unconsented) | **42.2/50 (84%)** | Verified via Ex `2.9` (`c_001_priya`) |
